@@ -1,8 +1,12 @@
 package storage_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"os"
 	"path/filepath"
@@ -20,7 +24,6 @@ var _ = Describe("Storage", func() {
 		filename        string
 		nestedDirectory string
 		store           storage.Storage
-		fakeTarrer      *fakes.Tarrer
 		fakeObject      *fakes.Object
 		fakeBucket      *fakes.Bucket
 		fakeReadCloser  *fakes.ReadCloser
@@ -28,8 +31,6 @@ var _ = Describe("Storage", func() {
 	)
 
 	BeforeEach(func() {
-		fakeTarrer = &fakes.Tarrer{}
-
 		fakeReadCloser = &fakes.ReadCloser{}
 		fakeWriteCloser = &fakes.WriteCloser{}
 
@@ -81,10 +82,9 @@ var _ = Describe("Storage", func() {
 		})
 
 		store = storage.Storage{
-			Name:     "passionfruit",
-			Bucket:   fakeBucket,
-			Object:   fakeObject,
-			Archiver: fakeTarrer,
+			Name:   "passionfruit",
+			Bucket: fakeBucket,
+			Object: fakeObject,
 		}
 	})
 
@@ -98,21 +98,32 @@ var _ = Describe("Storage", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(version.Ref).To(Equal("fresh-version"))
 
-			Expect(fakeTarrer.ArchiveCall.Receives.Output).To(Equal(fakeWriteCloser))
-			Expect(fakeTarrer.ArchiveCall.Receives.Files[1].NameInArchive).To(Equal(filepath.Base(filename)))
-			Expect(fakeTarrer.ArchiveCall.Receives.Files[2].NameInArchive).To(Equal(filepath.Base(nestedDirectory)))
+			Expect(tarballContents(fakeWriteCloser.Written.Bytes())).To(Equal(map[string]string{
+				"bbl-state.json":              fmt.Sprintf(`{"version": 14, "randomDir": "%s"}`, storageDir),
+				"nested-dir/":                 "",
+				"nested-dir/nested-data.json": fmt.Sprintf(`{"version": 999, "randomDir": "%s"}`, nestedDirectory),
+			}))
 
 			Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(1))
 		})
 
-		Context("when archiving the file returns an error", func() {
+		Context("when writing the tarball returns an error", func() {
 			BeforeEach(func() {
-				fakeTarrer.ArchiveCall.Returns.Error = errors.New("coconut")
+				fakeWriteCloser.WriteCall.Returns.Error = errors.New("coconut")
 			})
 
-			It("returns an error", func() {
+			It("returns an error and does not finish the upload", func() {
 				_, err := store.Upload(storageDir)
-				Expect(err).To(MatchError("coconut"))
+				Expect(err).To(MatchError(ContainSubstring("coconut")))
+
+				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(0))
+			})
+		})
+
+		Context("when the directory can not be read", func() {
+			It("returns an error and does not finish the upload", func() {
+				_, err := store.Upload(filepath.Join(storageDir, "does-not-exist"))
+				Expect(err).To(HaveOccurred())
 
 				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(0))
 			})
@@ -131,13 +142,27 @@ var _ = Describe("Storage", func() {
 	})
 
 	Describe("Download", func() {
+		var targetDir string
+
+		BeforeEach(func() {
+			targetDir = filepath.Join(storageDir, "target")
+			fakeReadCloser.Reader = bytes.NewReader(tarball(map[string]string{
+				"bbl-state.json":    `{"version": 14}`,
+				"vars/":             "",
+				"vars/bbl-vars.yml": "some: vars",
+				"terraform/main.tf": "resource {}",
+			}))
+		})
+
 		Context("when the object already exists", func() {
 			It("downloads the object and untars it", func() {
-				version, err := store.Download(storageDir)
+				version, err := store.Download(targetDir)
 				Expect(err).NotTo(HaveOccurred())
 				Expect(version.Ref).To(Equal("fresh-version"))
 
-				Expect(fakeTarrer.ExtractCall.Receives.SourceArchive).To(Equal(fakeReadCloser))
+				Expect(os.ReadFile(filepath.Join(targetDir, "bbl-state.json"))).To(Equal([]byte(`{"version": 14}`)))
+				Expect(os.ReadFile(filepath.Join(targetDir, "vars", "bbl-vars.yml"))).To(Equal([]byte("some: vars")))
+				Expect(os.ReadFile(filepath.Join(targetDir, "terraform", "main.tf"))).To(Equal([]byte("resource {}")))
 
 				Expect(fakeReadCloser.CloseCall.CallCount).To(Equal(1))
 				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(0))
@@ -154,11 +179,8 @@ var _ = Describe("Storage", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(version.Ref).To(Equal("fresh-version"))
 
-				Expect(fakeTarrer.ExtractCall.CallCount).To(Equal(0))
-
-				Expect(fakeTarrer.ArchiveCall.Receives.Output).To(Equal(fakeWriteCloser))
-				Expect(fakeTarrer.ArchiveCall.Receives.Files[1].Name()).To(Equal(filepath.Base(filename)))
-				Expect(fakeTarrer.ArchiveCall.Receives.Files[2].Name()).To(Equal(filepath.Base(nestedDirectory)))
+				Expect(tarballContents(fakeWriteCloser.Written.Bytes())).To(HaveKey("bbl-state.json"))
+				Expect(tarballContents(fakeWriteCloser.Written.Bytes())).To(HaveKey("nested-dir/nested-data.json"))
 
 				Expect(fakeReadCloser.CloseCall.CallCount).To(Equal(0))
 				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(1))
@@ -171,30 +193,38 @@ var _ = Describe("Storage", func() {
 			})
 
 			It("returns the error", func() {
-				_, err := store.Download(storageDir)
+				_, err := store.Download(targetDir)
 				Expect(err).To(MatchError("papaya"))
-
-				Expect(fakeTarrer.ExtractCall.CallCount).To(Equal(0))
-				Expect(fakeTarrer.ArchiveCall.CallCount).To(Equal(0))
 
 				Expect(fakeReadCloser.CloseCall.CallCount).To(Equal(0))
 				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(0))
 			})
 		})
 
-		Context("when reading the archive returns an error", func() {
+		Context("when the object is not a gzipped tarball", func() {
 			BeforeEach(func() {
-				fakeTarrer.ExtractCall.Returns.Error = errors.New("mango")
+				fakeReadCloser.Reader = bytes.NewBufferString("not a tarball")
 			})
 
 			It("returns the error", func() {
-				_, err := store.Download(storageDir)
-				Expect(err).To(MatchError("mango"))
-
-				Expect(fakeTarrer.ArchiveCall.CallCount).To(Equal(0))
+				_, err := store.Download(targetDir)
+				Expect(err).To(HaveOccurred())
 
 				Expect(fakeReadCloser.CloseCall.CallCount).To(Equal(1))
 				Expect(fakeWriteCloser.CloseCall.CallCount).To(Equal(0))
+			})
+		})
+
+		Context("when the tarball tries to write outside of the target directory", func() {
+			BeforeEach(func() {
+				fakeReadCloser.Reader = bytes.NewReader(tarball(map[string]string{"../escaped": "evil"}))
+			})
+
+			It("returns an error and does not write the file", func() {
+				_, err := store.Download(targetDir)
+				Expect(err).To(HaveOccurred())
+
+				Expect(filepath.Join(storageDir, "escaped")).NotTo(BeAnExistingFile())
 			})
 		})
 
@@ -204,7 +234,7 @@ var _ = Describe("Storage", func() {
 			})
 
 			It("returns the error", func() {
-				_, err := store.Download(storageDir)
+				_, err := store.Download(targetDir)
 				Expect(err).To(MatchError("mango"))
 			})
 		})
@@ -269,3 +299,41 @@ var _ = Describe("Storage", func() {
 		})
 	})
 })
+
+// tarball builds a gzipped tarball. Names that end with a slash become directories.
+func tarball(entries map[string]string) []byte {
+	buffer := &bytes.Buffer{}
+	gzipWriter := gzip.NewWriter(buffer)
+	tarWriter := tar.NewWriter(gzipWriter)
+	for name, content := range entries {
+		header := &tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(content))}
+		if name[len(name)-1] == '/' {
+			header = &tar.Header{Name: name, Typeflag: tar.TypeDir, Mode: 0o755}
+		}
+		Expect(tarWriter.WriteHeader(header)).To(Succeed())
+		_, err := tarWriter.Write([]byte(content))
+		Expect(err).NotTo(HaveOccurred())
+	}
+	Expect(tarWriter.Close()).To(Succeed())
+	Expect(gzipWriter.Close()).To(Succeed())
+	return buffer.Bytes()
+}
+
+// tarballContents maps the names of the entries of a gzipped tarball to their content.
+func tarballContents(data []byte) map[string]string {
+	gzipReader, err := gzip.NewReader(bytes.NewReader(data))
+	Expect(err).NotTo(HaveOccurred())
+	tarReader := tar.NewReader(gzipReader)
+
+	contents := map[string]string{}
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			return contents
+		}
+		Expect(err).NotTo(HaveOccurred())
+		content, err := io.ReadAll(tarReader)
+		Expect(err).NotTo(HaveOccurred())
+		contents[header.Name] = string(content)
+	}
+}
