@@ -1,6 +1,11 @@
 package fakes
 
+import "io"
+
 type ReadCloser struct {
+	// Reader, if set, provides the data returned by Read.
+	Reader io.Reader
+
 	ReadCall struct {
 		Receives struct {
 			Buffer []byte
@@ -21,6 +26,9 @@ type ReadCloser struct {
 
 func (r *ReadCloser) Read(p []byte) (n int, err error) {
 	r.ReadCall.Receives.Buffer = p
+	if r.Reader != nil {
+		return r.Reader.Read(p)
+	}
 	return r.ReadCall.Returns.BytesRead, r.ReadCall.Returns.Error
 }
 
