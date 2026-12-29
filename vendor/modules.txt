@@ -19,9 +19,10 @@ cloud.google.com/go/storage/internal/apiv2
 # github.com/Pallinder/go-randomdata v1.2.0
 ## explicit
 github.com/Pallinder/go-randomdata
-# github.com/andybalholm/brotli v1.0.4
-## explicit; go 1.12
+# github.com/andybalholm/brotli v1.2.7
+## explicit; go 1.22
 github.com/andybalholm/brotli
+github.com/andybalholm/brotli/matchfinder
 # github.com/dsnet/compress v0.0.2-0.20210315054119-f66993602bf5
 ## explicit; go 1.9
 github.com/dsnet/compress
